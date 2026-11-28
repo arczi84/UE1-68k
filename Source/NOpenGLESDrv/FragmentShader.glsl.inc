@@ -41,7 +41,11 @@ uniform sampler2D uTexture3;
 
 void main()
 {
+#if defined(SF_Fogmap) && !defined(SF_Texture0)
+	lowp vec4 Out = vec4(0.0); // fog-only pass: the fog map alone
+#else
 	lowp vec4 Out = vec4(1.0);
+#endif
 
 #ifdef SF_Texture0
 	lowp vec4 Texel0 = texture2D(uTexture0, vTexCoord0);
@@ -56,9 +60,24 @@ void main()
 #ifdef SF_Texture1
 	lowp vec4 Texel1 = texture2D(uTexture1, vTexCoord1);
 #ifdef SF_Lightmap
-	Out.rgb *= Texel1.rgb * 2.0 * LIGHTMAP_OVERBRIGHT;
+	// The MiniGL renderer's model (BrightnessCorrection.h): the 7-bit lightmap
+	// times 4, clamped, scaled by 0.5+Brightness (SoftDrv), clamped again, so
+	// lighting never brightens a texture beyond its own colour.
+	Out.rgb *= min(min(Texel1.rgb * 4.0, 1.0) * (0.5 + uBrightness), 1.0);
 #else
 	Out *= Texel1;
+#endif
+#endif
+
+	// Detail before fog, as the MiniGL renderer's passes (detail, then fog).
+#ifdef SF_Texture3
+	lowp vec4 Texel3 = texture2D(uTexture3, vTexCoord3) * 2.0;
+#ifdef SF_Detail
+	// Full strength at every distance and only darkening (2x, clamped), as
+	// the MiniGL renderer's detail pass (ExpandMiniGLDetail).
+	Out.rgb *= min(Texel3.rgb, 1.0);
+#else
+	Out.rgb *= Texel3.rgb;
 #endif
 #endif
 
@@ -73,18 +92,6 @@ void main()
 #endif
 #endif
 
-#ifdef SF_Texture3
-	lowp vec4 Texel3 = texture2D(uTexture3, vTexCoord3) * 2.0;
-#ifdef SF_Detail
-	// TODO: XOpenGLDrv does some RGB->HSV->RGB magic on detail maps, we just * 2 instead
-	lowp float DetailScale = clamp(0.65 - vPosition.z / 380.0, 0.0, 1.0);
-	Texel3 = mix(vec4(1.0), Texel3, DetailScale);
-	Out.rgb *= Texel3.rgb;
-#else
-	Out.rgb *= Texel3.rgb;
-#endif
-#endif
-
 #ifdef SF_VtxColor
 	Out *= vVtxColor;
 #endif
@@ -93,7 +100,7 @@ void main()
 	Out.rgb = vVtxFog.rgb + Out.rgb * (1.0 - vVtxFog.a);
 #endif
 
-	Out.rgb *= 0.5 + 1.5 * uBrightness;
+	// Brightness scales the lightmaps only (above), as in the MiniGL renderer.
 
 	gl_FragColor = Out;
 }

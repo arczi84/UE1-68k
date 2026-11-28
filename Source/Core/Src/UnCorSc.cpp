@@ -18,6 +18,15 @@ Revision history:
 
 CORE_API void (UObject::*GIntrinsics[EX_Max])( FFrame &Stack, BYTE *&Result );
 CORE_API int GIntrinsicDuplicate=0;
+static int GIntrinsicsInitialized=0;
+
+#ifdef PLATFORM_AMIGA
+extern "C" void AmigaResetIntrinsicRegistry()
+{
+	GIntrinsicDuplicate = 0;
+	GIntrinsicsInitialized = 0;
+}
+#endif
 
 #if DO_SLOW_GUARD
 	static int Runaway=0;
@@ -847,10 +856,14 @@ AUTOREGISTER_INTRINSIC( UObject, EX_ByteToString, execByteToString );
 void UObject::execIntToByte( FFrame& Stack, BYTE*& Result )
 {
 	guardSlow(UObject::execIntToByte);
-	BYTE Buffer[MAX_CONST_SIZE];
-	Result = Buffer;
-	Stack.Step( Stack.Object, Result );
-	*(BYTE*)Result = *(INT*)Result;
+	// Evaluate into a local buffer and store the byte in the caller's.
+	// This used to repoint the caller's Result at the local Buffer, so e.g.
+	// ExecLet read the assigned byte from a dead stack frame (Mover.KeyNum
+	// became 66 with clib2, whose stack contents differ from libnix's).
+	BYTE Buffer[MAX_CONST_SIZE], *Addr=Buffer;
+	Stack.Step( Stack.Object, Addr );
+	if( Result )
+		*(BYTE*)Result = (BYTE)*(INT*)Addr;
 	unguardexecSlow;
 }
 AUTOREGISTER_INTRINSIC( UObject, EX_IntToByte, execIntToByte );
@@ -2728,10 +2741,9 @@ AUTOREGISTER_INTRINSIC( UObject, EX_Iterator, execIterator );
 //
 BYTE CORE_API GRegisterIntrinsic( int iIntrinsic, void* Func )
 {
-	static int Initialized = 0;
-	if( !Initialized )
+	if( !GIntrinsicsInitialized )
 	{
-		Initialized = 1;
+		GIntrinsicsInitialized = 1;
 		for( int i=0; i<ARRAY_COUNT(GIntrinsics); i++ )
 			GIntrinsics[i] = &UObject::execUndefined;
 	}

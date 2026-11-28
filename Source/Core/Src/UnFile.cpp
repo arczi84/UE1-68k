@@ -7,6 +7,7 @@
 =============================================================================*/
 
 #include "CorePrivate.h"
+#include "UnArrayDiag.h"
 
 #include <math.h>
 #include <float.h>
@@ -14,6 +15,58 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef UE_ARRAY_DIAG
+FArrayDiagContext GArrayDiagContext = { "outside object serialization", "none", NULL, 0, 0 };
+extern "C" const char _stext;
+extern "C" void AmigaArrayReport( const char* Text );
+static void ReportBadArray( const char* Reason, void* Array, void* Data, INT Num,
+	INT Max, INT ElementSize, DWORD Bytes, void* Caller )
+{
+	char Text[1200];
+	INT Position = GArrayDiagContext.Archive ? GArrayDiagContext.Archive->Tell() : -1;
+	snprintf( Text, sizeof(Text),
+		"Array diagnostic " __DATE__ " " __TIME__ "\n"
+		"reason=%s array=%p data=%p num=%d max=%d element=%d bytes_hex=%08lx\n"
+		"caller=%p text_offset=%08lx\nfile=%s\nobject=%s\nposition=%d export_offset=%d export_size=%d\n",
+		Reason, Array, Data, Num, Max, ElementSize, (unsigned long)Bytes, Caller,
+		(unsigned long)Caller-(unsigned long)&_stext, GArrayDiagContext.File,
+		GArrayDiagContext.Object, Position, GArrayDiagContext.Offset, GArrayDiagContext.Size );
+	AmigaArrayReport( Text );
+	appErrorf( "%s", Text );
+}
+#endif
+
+#ifdef UE_ALLOC_DIAG
+FAllocDiagContext GAllocDiag = {};
+FDrawMeshCallContext GDrawMeshCall = {};
+extern "C" void AmigaAllocReport(const char* Text, const void* Actor, unsigned long ActorSize, const void* Mesh, unsigned long MeshSize);
+CORE_API void appAllocDiagFailure(INT Size, const char* Reason)
+{
+	static INT Reported=0;
+	if(Reported) return;
+	Reported=1;
+	// Snapshot names were copied before rendering; don't dereference actors
+	// or allocate through the engine once malloc has failed.
+	static char Text[2048];
+	snprintf(Text,sizeof(Text),
+		"UE allocation diagnostic " __DATE__ " " __TIME__ "\nreason=%s size_or_count=%d hex=%08lx\n"
+		"actor=%s class=%s mesh=%s\nstage=%s verts=%d tris=%d particles=%d\n"
+		"actor_ptr=%p mesh_ptr=%p sizeof_actor=%d sizeof_mesh=%d\n"
+		"actor_mesh_offset=%d mesh_frameverts_offset=%d mesh_tris_offset=%d\n"
+		"actor_index=%d mesh_index=%d actor_registered=%d mesh_registered=%d\n"
+		"caller_site=%s caller_actor=%p caller_frame=%p caller_sprite=%p actor_matches=%d\n",
+		Reason,Size,(unsigned long)(DWORD)Size,GAllocDiag.Actor,GAllocDiag.Class,
+		GAllocDiag.Mesh,GAllocDiag.Stage ? GAllocDiag.Stage : "outside DrawMesh",
+		GAllocDiag.Verts,GAllocDiag.Tris,GAllocDiag.Particles,
+		GAllocDiag.ActorAddress,GAllocDiag.MeshAddress,GAllocDiag.ActorSize,GAllocDiag.MeshSize,
+		GAllocDiag.MeshOffset,GAllocDiag.FrameVertsOffset,GAllocDiag.TrisOffset,
+		GAllocDiag.ActorIndex,GAllocDiag.MeshIndex,GAllocDiag.ActorRegistered,GAllocDiag.MeshRegistered,
+		GDrawMeshCall.Site ? GDrawMeshCall.Site : "none",GDrawMeshCall.Actor,
+		GDrawMeshCall.Frame,GDrawMeshCall.Sprite,(INT)(GDrawMeshCall.Actor==GAllocDiag.ActorAddress));
+	AmigaAllocReport(Text,GAllocDiag.ActorAddress,GAllocDiag.ActorSize,GAllocDiag.MeshAddress,GAllocDiag.MeshSize);
+}
+#endif
 
 #ifdef PLATFORM_WIN32
 #include <direct.h>
@@ -77,6 +130,12 @@ void FArchive::Printf( const char* Fmt, ... )
 void FArray::Realloc( INT ElementSize )
 {
 	guard(FArray::Realloc);
+#ifdef UE_ARRAY_DIAG
+	if( ArrayNum<0 || ArrayMax<0 || ArrayNum>ArrayMax || ElementSize<=0
+		|| (DWORD)ArrayMax>0x7fffffffUL/(DWORD)ElementSize )
+		ReportBadArray( "FArray::Realloc", this, Data, ArrayNum, ArrayMax, ElementSize,
+			(DWORD)ArrayMax*(DWORD)ElementSize, __builtin_return_address(0) );
+#endif
 	Data = appRealloc( Data, ArrayMax*ElementSize, "FArray" );
 	unguardf(( "%i*%i", ArrayMax, ElementSize ));
 }
@@ -218,12 +277,46 @@ CORE_API void appDumpAllocs( FOutputDevice* Out )
 #endif
 	unguard;
 }
+#ifdef UE_AMIGA_SMALLALLOC
+// Size-class allocator (AmigaSmallAlloc.cpp): avoids libnix malloc's exec
+// Allocate() list walk for every small new/delete.
+extern "C" void* AmigaSmallAlloc( unsigned long Size );
+extern "C" void AmigaSmallFree( void* Ptr );
+extern "C" int AmigaSmallOwns( const void* Ptr );
+extern "C" unsigned long AmigaSmallCapacity( const void* Ptr );
+#define malloc(Size) AmigaSmallAlloc(Size)
+#define free(Ptr) AmigaSmallFree(Ptr)
+static void* AmigaSmallRealloc( void* Ptr, INT NewSize )
+{
+	if( !Ptr )
+		return AmigaSmallAlloc( NewSize );
+	if( !AmigaSmallOwns( Ptr ) )
+		return realloc( Ptr, NewSize );
+	const unsigned long Capacity = AmigaSmallCapacity( Ptr );
+	if( (unsigned long)NewSize <= Capacity )
+		return Ptr;
+	void* Result = AmigaSmallAlloc( NewSize );
+	if( Result )
+	{
+		appMemcpy( Result, Ptr, Capacity );
+		AmigaSmallFree( Ptr );
+	}
+	return Result;
+}
+#define realloc(Ptr,Size) AmigaSmallRealloc(Ptr,Size)
+#endif
 CORE_API void* appMalloc( INT Size, const char* Tag )
 {
 	guard(appMalloc);
+#ifdef UE_ALLOC_DIAG
+	if(Size<=0) appAllocDiagFailure(Size,Tag);
+#endif
 	check(Size>0);
 
 	void* Ptr = malloc( Size );
+#ifdef UE_ALLOC_DIAG
+	if(!Ptr) appAllocDiagFailure(Size,Tag);
+#endif
 	check(Ptr);
 
 #if CHECK_ALLOCS
@@ -249,6 +342,10 @@ CORE_API void appFree( void* Ptr )
 CORE_API void* appRealloc( void* Ptr, INT NewSize, const char* Tag )
 {
 	guard(appRealloc);
+#ifdef UE_ARRAY_DIAG
+	if( NewSize<0 )
+		ReportBadArray( Tag, NULL, Ptr, -1, NewSize, 1, (DWORD)NewSize, __builtin_return_address(0) );
+#endif
 	check(NewSize>=0);
 
 #if CHECK_ALLOCS
@@ -296,6 +393,11 @@ CORE_API void* appRealloc( void* Ptr, INT NewSize, const char* Tag )
 
 	unguardf(( "%08X %i %s", (INT)Ptr, NewSize, Tag ));
 }
+#ifdef UE_AMIGA_SMALLALLOC
+#undef malloc
+#undef free
+#undef realloc
+#endif
 
 /*-----------------------------------------------------------------------------
 	Math functions.
@@ -335,11 +437,7 @@ CORE_API DOUBLE appAtan2( DOUBLE Y, FLOAT X )
 }
 CORE_API DOUBLE appSqrt( DOUBLE Value )
 {
-#ifdef PLATFORM_PSVITA
-	return __builtin_sqrt(Value);
-#else
 	return sqrt(Value);
-#endif
 }
 CORE_API DOUBLE appPow( DOUBLE A, DOUBLE B )
 {
@@ -357,6 +455,21 @@ CORE_API FLOAT appFrand()
 {
 	return rand() / (FLOAT)RAND_MAX;
 }
+#if !(defined(__mc68000__) && defined(__HAVE_68881__))
+// On 68k with an FPU these are inlined in UnFile.h; see the comment there.
+CORE_API INT appFloor( FLOAT Value )
+{
+	return (INT)floorf(Value);
+}
+CORE_API INT appCeil( FLOAT Value )
+{
+	return (INT)ceilf(Value);
+}
+CORE_API INT appRound( FLOAT Value )
+{
+	return (INT)floorf(Value + 0.5f);
+}
+#endif
 
 /*-----------------------------------------------------------------------------
 	File functions.
@@ -533,8 +646,57 @@ CORE_API TArray<FString> appFindFiles( const char* Spec )
 //
 // Standard file functions.
 //
+#ifdef PLATFORM_AMIGA
+// Translate a Unix-style relative path to AmigaDOS syntax:
+//   "../Maps/Entry.unr" -> "/Maps/Entry.unr"   ("/" means parent on Amiga)
+//   "./System/x"        -> "System/x"
+//   leading "/" stays (already parent), absolute "Vol:" paths pass through.
+// The engine builds paths like "..\Maps\..." (backslash) and "../Maps/..."; we
+// also normalize backslashes to '/'. AmigaDOS filesystems accept '/' as the
+// separator, so only the ".." segments need rewriting.
+static const char* AmigaTranslatePath( const char* Path, char* Out, int OutSize )
+{
+	// Absolute AmigaDOS path (contains a volume ':') — leave as-is.
+	if( strchr( Path, ':' ) )
+		return Path;
+
+	char Norm[1024];
+	int n = 0;
+	for( const char* p = Path; *p && n < (int)sizeof(Norm)-1; ++p )
+		Norm[n++] = (*p == '\\') ? '/' : *p;
+	Norm[n] = 0;
+
+	int o = 0;
+	const char* p = Norm;
+	while( *p && o < OutSize-1 )
+	{
+		if( p[0]=='.' && p[1]=='.' && (p[2]=='/'||p[2]==0) )
+		{
+			// "../" -> "/"
+			Out[o++] = '/';
+			p += (p[2]=='/') ? 3 : 2;
+		}
+		else if( p[0]=='.' && p[1]=='/' )
+		{
+			// "./" -> ""
+			p += 2;
+		}
+		else
+		{
+			Out[o++] = *p++;
+		}
+	}
+	Out[o] = 0;
+	return Out;
+}
+#endif
+
 CORE_API FILE* appFopen( const char* Path, const char* Mode )
 {
+#ifdef PLATFORM_AMIGA
+	char AmigaPath[1024];
+	Path = AmigaTranslatePath( Path, AmigaPath, sizeof(AmigaPath) );
+#endif
 	FILE* F = fopen( Path, Mode );
 
 #ifdef PLATFORM_CASE_SENSITIVE_FS
@@ -1002,7 +1164,67 @@ CORE_API INT appAtoi( const char* Str )
 }
 CORE_API FLOAT appAtof( const char* Str )
 {
+	// The Amiga libnix atof() returns a double using an ABI which does not
+	// match this GCC build.  The returned value consequently arrived as 0,
+	// breaking every floating-point config value and input command such as
+	// "Axis aBaseY Speed=+300.0".  Parse directly into FLOAT on Amiga.
+#ifdef PLATFORM_AMIGA
+	while( *Str==' ' || *Str=='\t' || *Str=='\r' || *Str=='\n' )
+		Str++;
+
+	FLOAT Sign = 1.0f;
+	if( *Str=='-' )
+	{
+		Sign = -1.0f;
+		Str++;
+	}
+	else if( *Str=='+' )
+		Str++;
+
+	FLOAT Value = 0.0f;
+	while( *Str>='0' && *Str<='9' )
+	{
+		Value = Value * 10.0f + FLOAT(*Str-'0');
+		Str++;
+	}
+
+	if( *Str=='.' )
+	{
+		Str++;
+		FLOAT Place = 0.1f;
+		while( *Str>='0' && *Str<='9' )
+		{
+			Value += FLOAT(*Str-'0') * Place;
+			Place *= 0.1f;
+			Str++;
+		}
+	}
+
+	if( *Str=='e' || *Str=='E' )
+	{
+		Str++;
+		INT ExponentSign = 1;
+		if( *Str=='-' )
+		{
+			ExponentSign = -1;
+			Str++;
+		}
+		else if( *Str=='+' )
+			Str++;
+
+		INT Exponent = 0;
+		while( *Str>='0' && *Str<='9' )
+		{
+			Exponent = Min( Exponent * 10 + INT(*Str-'0'), 38 );
+			Str++;
+		}
+		while( Exponent-- > 0 )
+			Value = ExponentSign > 0 ? Value * 10.0f : Value * 0.1f;
+	}
+	return Sign * Value;
+#else
 	return atof( Str );
+#endif
 }
 CORE_API INT appStrtoi( const char* Start, char** End, INT Base )
 {
@@ -1055,10 +1277,16 @@ const char* appStrfind( const char* str, const char* find )
 //
 // Throw a string exception with a message.
 //
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+extern "C" void AmigaDebugLogf( const char* Fmt, ... );
+#endif
 CORE_API void VARARGS appThrowf( const char* Fmt, ... )
 {
 	static char TempStr[4096];
 	GET_VARARGS(TempStr,Fmt);
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+	AmigaDebugLogf( "[Amiga] appThrowf: throwing '%s'", TempStr );
+#endif
 	throw( TempStr );
 }
 

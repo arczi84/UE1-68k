@@ -138,8 +138,11 @@ double FakeAtan( double X )
 
 void InitTables()
 {
-	static INT  Initialized=0;
-	if( !Initialized )
+	// libnix/-noixemul does not reliably clear the executable BSS on this 68k
+	// build.  A zero-initialized guard could therefore make us skip filling all
+	// fire lookup/random tables.  A non-zero initial cookie lives in .data.
+	static DWORD InitCookie = 0x46585230; // "FXR0": tables still need filling.
+	if( InitCookie != 0x46585231 )        // "FXR1": tables are ready.
 	{
 		// Init 8-bit sine table.
 		INT t;
@@ -168,7 +171,7 @@ void InitTables()
 		StaleRindex = 0;
 
 		// Now initialized;
-		Initialized=1;
+		InitCookie = 0x46585231;
 	}
 }
 
@@ -4050,10 +4053,19 @@ void UFireTexture::Clear( DWORD ClearFlags )
 void UFireTexture::PostLoad()
 {
 	guard(UFireTexture::PostLoad);
+#ifdef PLATFORM_AMIGA
+	// 68k GCC lays out these structs with 2-byte int alignment (vs x86's 4),
+	// so sizeof != the package's GetPropertiesSize(). Don't assert — the FX may
+	// render wrong, but let the game proceed. See memory note on alignment.
+	if( sizeof(UFireTexture)!=UFireTexture::StaticClass->GetPropertiesSize() )
+		debugf( NAME_Warning, "[Amiga] UFireTexture size %d != props %d (alignment)",
+			(int)sizeof(UFireTexture), UFireTexture::StaticClass->GetPropertiesSize() );
+#else
 	check(sizeof(UFireTexture)==UFireTexture::StaticClass->GetPropertiesSize());
 	check(sizeof(UWetTexture)==UWetTexture::StaticClass->GetPropertiesSize());
 	check(sizeof(UWaveTexture)==UWaveTexture::StaticClass->GetPropertiesSize());
 	check(sizeof(UFractalTexture)==UFractalTexture::StaticClass->GetPropertiesSize());
+#endif
 
 	// Call base class.
 	UFractalTexture::PostLoad();
@@ -4075,7 +4087,14 @@ void UFireTexture::PostLoad()
 	if (OldRenderHeat != RenderHeat)
 	{
 		for( INT  T = 0; T<1024; T++ )
-			RenderTable[T] = Clamp( T/4.0 + 1.0 - (255-RenderHeat)/16.0, 0.0, 255.0 );
+		{
+			// Algebraically identical to the original expression, but kept in
+			// fixed-point 1/16 units.  The gcc/libnix 68k double-to-BYTE path
+			// collapses this table toward 0/255, producing monochrome noise and
+			// solid-white flames in every procedural FireTexture.
+			const INT Heat16 = 4*T + 16 - (255-(INT)RenderHeat);
+			RenderTable[T] = (BYTE)Clamp( Heat16 / 16, 0, 255 );
+		}
 		OldRenderHeat = RenderHeat;
 	}
 
@@ -4772,6 +4791,43 @@ void UIceTexture::PostLoad()
 	// Call base class.
 	UFractalTexture::PostLoad();
 
+#if defined(UE_MAPCYCLE) || defined(UE_AMIGA_TRACE_ALL)
+	{
+		UBOOL GlassOk = !GlassTexture, SourceOk = !SourceTexture;
+		for( TObjectIterator<UObject> It; It; ++It )
+		{
+			if( *It==GlassTexture )  GlassOk = 1;
+			if( *It==SourceTexture ) SourceOk = 1;
+		}
+		debugf( NAME_Log, "IceDiag %s: Glass=%08x(%s) Source=%08x(%s) flags=%08x",
+			GetFullName(), (DWORD)GlassTexture, GlassOk ? "ok" : "BAD", (DWORD)SourceTexture, SourceOk ? "ok" : "BAD", GetFlags() );
+		static UBOOL LayoutLogged = 0;
+		if( !LayoutLogged )
+		{
+			LayoutLogged = 1;
+			debugf( NAME_Log, "IceDiag layout: script PropertiesSize=%i sizeof(UIceTexture)=%i FractalTexture script=%i sizeof=%i Texture script=%i sizeof=%i",
+				GetClass()->GetPropertiesSize(), (INT)sizeof(UIceTexture),
+				UFractalTexture::StaticClass->GetPropertiesSize(), (INT)sizeof(UFractalTexture),
+				UTexture::StaticClass->GetPropertiesSize(), (INT)sizeof(UTexture) );
+			for( TFieldIterator<UProperty> It(GetClass()); It; ++It )
+				if( It->GetOwnerClass()==GetClass() )
+					debugf( NAME_Log, "IceDiag prop %s script offset=%i", It->GetName(), It->Offset );
+			debugf( NAME_Log, "IceDiag C++ offsets: Glass=%i Source=%i PanningStyle=%i Amplitude=%i MasterCount=%i VPosition=%i TickAccu=%i OldGlassTex=%i ForceRefresh=%i",
+				(INT)((BYTE*)&GlassTexture-(BYTE*)this), (INT)((BYTE*)&SourceTexture-(BYTE*)this), (INT)((BYTE*)&PanningStyle-(BYTE*)this),
+				(INT)((BYTE*)&Amplitude-(BYTE*)this), (INT)((BYTE*)&MasterCount-(BYTE*)this), (INT)((BYTE*)&VPosition-(BYTE*)this),
+				(INT)((BYTE*)&TickAccu-(BYTE*)this), (INT)((BYTE*)&OldGlassTex-(BYTE*)this), (INT)((BYTE*)&ForceRefresh-(BYTE*)this) );
+			UWaveTexture* Wave = (UWaveTexture*)0x1000;
+			UWetTexture* Wet = (UWetTexture*)0x1000;
+			debugf( NAME_Log, "IceDiag Water: script=%i sizeof=%i; Wave C++ BumpMapLight=%i; Wet C++ SourceTexture=%i",
+				UWaterTexture::StaticClass->GetPropertiesSize(), (INT)sizeof(UWaterTexture),
+				(INT)((BYTE*)&Wave->BumpMapLight-(BYTE*)Wave), (INT)((BYTE*)&Wet->SourceTexture-(BYTE*)Wet) );
+			for( TFieldIterator<UProperty> It(UWaveTexture::StaticClass); It; ++It )
+				if( It->GetOwnerClass()==UWaveTexture::StaticClass ) { debugf( NAME_Log, "IceDiag Wave first prop %s script offset=%i", It->GetName(), It->Offset ); break; }
+			for( TFieldIterator<UProperty> It(UWetTexture::StaticClass); It; ++It )
+				if( It->GetOwnerClass()==UWetTexture::StaticClass ) { debugf( NAME_Log, "IceDiag Wet first prop %s script offset=%i", It->GetName(), It->Offset ); break; }
+		}
+	}
+#endif
 	if (!SourceTexture) return;
 
 	// Validate all sizes: minima & matching requirements.

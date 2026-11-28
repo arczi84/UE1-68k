@@ -2,8 +2,21 @@
 	Dependencies.
 ------------------------------------------------------------------------------------*/
 
+#ifdef AMIGA_USE_OGLES2
+// The Amiga headers define a signed BYTE which collides with UE1's BYTE
+// (same as NOpenGLDrvPrivate.h does for MiniGL).
+#ifdef EXEC_TYPES_H
+#undef EXEC_TYPES_H
+#endif
+#define BYTE OGLES2AmigaByte
+#include <proto/ogles2.h>
+#include <GLES2/gl2ext.h>
+#undef BYTE
+#include "AmigaMat4.h"
+#else
 #include "glad.h"
 #include "glm/matrix.hpp"
+#endif
 #include "RenderPrivate.h"
 
 /*------------------------------------------------------------------------------------
@@ -59,7 +72,16 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 	static constexpr INT MaxTexUnits = 4;
 
 	// Options.
+#ifdef AMIGA_USE_OGLES2
+	BYTE TextureFilter; // 0=Nearest, 1=Bilinear: the MiniGL build's INI key, set by the menu
+	FLOAT LastAutoFOV;
+	FLOAT Anisotropy;    // INI: anisotropic filtering level, 0 or 1 = off
+	FLOAT MaxAnisotropy; // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, 0 = not supported
+	INT MSAA;            // INI: 0 or 4 (ogles2 context, takes effect at the next start)
+	FLOAT FixedFOV;      // INI FOV=: used when AutoFOV is off
+#else
 	UBOOL NoFiltering;
+#endif
 	UBOOL UseBGRA;
 	UBOOL Overbright;
 	UBOOL DetailTextures;
@@ -73,18 +95,68 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 		GLuint Id;
 		INT BaseMip;
 		INT MaxLevel;
-#ifdef PLATFORM_PSVITA
-		void *DataPtrs[3];
-		int CurDataPtr;
-#endif
 	};
+#ifdef AMIGA_USE_OGLES2
+	// Hashed instead of TMap: TMap::Find is a linear search, and every light
+	// and fog map has a cache id of its own (thousands per level), so
+	// SetTexture took 11% of the frame on the PiStorm.
+	struct FBindHash
+	{
+		TArray<QWORD> Keys;
+		TArray<FCachedTexture> Values;
+		TArray<INT> Buckets; // index + 1, 0 = empty; the size is a power of two
+		INT Size() { return Keys.Num(); }
+		static DWORD HashOf( QWORD Key )
+		{
+			DWORD H = (DWORD)Key ^ (DWORD)( Key >> 32 );
+			H ^= H >> 16; H *= 0x45d9f3b; H ^= H >> 16;
+			return H;
+		}
+		void Insert( INT Index )
+		{
+			const DWORD Mask = Buckets.Num() - 1;
+			DWORD Slot = HashOf( Keys(Index) ) & Mask;
+			while( Buckets(Slot) )
+				Slot = ( Slot + 1 ) & Mask;
+			Buckets(Slot) = Index + 1;
+		}
+		FCachedTexture* Find( QWORD Key )
+		{
+			if( !Buckets.Num() )
+				return NULL;
+			const DWORD Mask = Buckets.Num() - 1;
+			for( DWORD Slot = HashOf( Key ) & Mask; Buckets(Slot); Slot = ( Slot + 1 ) & Mask )
+				if( Keys(Buckets(Slot) - 1) == Key )
+					return &Values(Buckets(Slot) - 1);
+			return NULL;
+		}
+		FCachedTexture* Add( QWORD Key, const FCachedTexture& Value )
+		{
+			if( ( Keys.Num() + 1 ) * 4 > Buckets.Num() * 3 )
+			{
+				const INT NewSize = Buckets.Num() ? Buckets.Num() * 2 : 1024;
+				Buckets.Empty();
+				Buckets.AddZeroed( NewSize );
+				for( INT i = 0; i < Keys.Num(); i++ )
+					Insert( i );
+			}
+			const INT Index = Keys.AddItem( Key );
+			Values.AddItem( Value );
+			Insert( Index );
+			return &Values(Index);
+		}
+		void Empty()
+		{
+			Keys.Empty();
+			Values.Empty();
+			Buckets.Empty();
+		}
+	};
+	FBindHash BindMap;
+#else
 	TMap<QWORD, FCachedTexture> BindMap;
-	TArray<GLuint> TexAlloc;
-
-#ifdef PLATFORM_PSVITA
-	TArray<QWORD> DynamicTextures;
-	void *NextTexData;
 #endif
+	TArray<GLuint> TexAlloc;
 
 	// Currently bound textures.
 	struct FTexInfo
@@ -104,6 +176,10 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 		GLint Uniforms[UF_Count];
 		UBOOL Attribs[AT_Count];
 		DWORD NumFloats;
+#ifdef AMIGA_USE_OGLES2
+		DWORD MtxSerial;        // version of the matrix/brightness last
+		DWORD BrightnessSerial; // given to this program
+#endif
 	};
 	TMap<DWORD, FCachedShader> ShaderMap;
 
@@ -179,6 +255,10 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 	// UNOpenGLESRenderDevice interface.
 	void UpdateUniforms();
 	GLuint CompileShader( GLenum Type, const char* Text );
+	void BuildShaderText( DWORD ShaderFlags, FString& VSText, FString& FSText );
+#ifdef AMIGA_USE_OGLES2
+	void DumpShaders();
+#endif
 	FCachedShader* CreateShader( DWORD ShaderFlags );
 	void SetShader( DWORD ShaderFlags );
 	void SetSceneNode( FSceneNode* Frame );
@@ -190,6 +270,36 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 	void UpdateSwapInterval();
 
 private:
+	DWORD BoundAttribMask;
+	DWORD MtxSerial, BrightnessSerial;
+	// glActiveTexture only when the unit changes.
+	INT ActiveUnit;
+	inline void SetActiveUnit( INT TMU )
+	{
+		if( ActiveUnit != TMU )
+		{
+			glActiveTexture( GL_TEXTURE0 + TMU );
+			ActiveUnit = TMU;
+		}
+	}
+	void UnbindTexture( INT TMU );
+
+	// Depth test state, changed only when it differs: canvas tiles turn it off,
+	// and toggling it around every tile split the batches (each timedemo
+	// character became a draw of its own).
+	UBOOL DepthTestOff;
+	inline void SetDepthTest( UBOOL On )
+	{
+		if( DepthTestOff == !On )
+			return;
+		FlushTriangles();
+		if( On )
+			glEnable( GL_DEPTH_TEST );
+		else
+			glDisable( GL_DEPTH_TEST );
+		DepthTestOff = !On;
+	}
+
 	// Fixed function mode emulation.
 	inline void FlushTriangles()
 	{
@@ -198,7 +308,7 @@ private:
 			check( IdxDataPtr <= IdxDataEnd );
 			check( VtxDataPtr <= VtxDataEnd );
 			if ( UseVAO )
-				glBufferData( GL_ARRAY_BUFFER, ( (BYTE*)VtxDataPtr - (BYTE*)VtxData ), (void*)VtxData, GL_DYNAMIC_DRAW );
+				glBufferSubData( GL_ARRAY_BUFFER, 0, ( (BYTE*)VtxDataPtr - (BYTE*)VtxData ), VtxData );
 			glDrawElements( GL_TRIANGLES, IdxDataPtr - IdxData, GL_UNSIGNED_SHORT, IdxData );
 			IdxCount = 0;
 		}

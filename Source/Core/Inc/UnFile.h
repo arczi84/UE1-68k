@@ -63,6 +63,7 @@ CORE_API void appHandleSuspendResume( UBOOL bIsSuspending );
 -----------------------------------------------------------------------------*/
 
 CORE_API const char* ConfigFilename();
+CORE_API UBOOL SaveAllConfigs();
 CORE_API UBOOL GetConfigBool( const char* Section, const char* Key, UBOOL& Value, const char* FileName=NULL );
 CORE_API UBOOL GetConfigInt( const char* Section, const char* Key, INT& Value, const char* FileName=NULL );
 CORE_API UBOOL GetConfigFloat( const char* Section, const char* Key, FLOAT& Value, const char* FileName=NULL );
@@ -176,9 +177,14 @@ CORE_API void VARARGS appThrowf( const char* Fmt, ... );
 //
 // Normal timing.
 //
-#ifdef __vita__
-#define uclock(Timer)
-#define uunclock(Timer)
+// Optional MiniGL build: remove fine-grained rendering statistics only.
+// Engine tick timing, clocks used by gameplay, and timedemo remain unchanged.
+// Amiga release packages: none at all. They only feed "stat" and logs (game
+// time comes from appSeconds), and on the Amiga every appCycles() is a
+// ReadEClock: ~140 per frame from ProcessEvent/MoveActor/ProcessState.
+#if defined(UE_DISABLE_RENDER_TIMING) && (defined(RENDER_EXPORTS) || defined(NOPENGLDRV_USE_MINIGL) || ( defined(PLATFORM_AMIGA) && defined(UE_RELEASE_PACKAGE) ))
+#define uclock(Timer)   {}
+#define uunclock(Timer) {}
 #else
 #define uclock(Timer)   {Timer -= appCycles();}
 #define uunclock(Timer) {Timer += appCycles()-34;}
@@ -187,7 +193,7 @@ CORE_API void VARARGS appThrowf( const char* Fmt, ... );
 //
 // Performance critical timing.
 //
-#if DO_SLOW_CLOCK
+#if DO_SLOW_CLOCK && !(defined(UE_DISABLE_RENDER_TIMING) && (defined(RENDER_EXPORTS) || defined(NOPENGLDRV_USE_MINIGL) || ( defined(PLATFORM_AMIGA) && defined(UE_RELEASE_PACKAGE) )))
 	#define clockSlow(Timer)   {Timer-=appCycles();}
 	#define unclockSlow(Timer) {Timer+=appCycles();}
 #else
@@ -378,9 +384,36 @@ CORE_API DOUBLE appPow( DOUBLE A, DOUBLE B );
 CORE_API UBOOL appIsNan( DOUBLE Value );
 CORE_API INT appRand();
 CORE_API FLOAT appFrand();
-FORCEINLINE INT appRound( FLOAT Value ) { return (INT)(Value + 0.5f); }
-FORCEINLINE INT appFloor( FLOAT Value ) { return (INT)Value - (Value < (FLOAT)(INT)Value ? 1 : 0); }
-FORCEINLINE INT appCeil ( FLOAT Value ) { return (INT)Value + (Value > (FLOAT)(INT)Value ? 1 : 0); }
+#if defined(__mc68000__) && defined(__HAVE_68881__)
+// floorf()/ceilf() are out-of-line libm calls here, which showed up as ~7.6%
+// of frame time in appRound plus another ~5.3% inside floorf itself.  A plain
+// C cast compiles straight to fintrz+fmove.l on the 68k FPU, so these stay in
+// registers and get inlined into the hot rasteriser loops.
+//
+// The cast truncates toward zero while floorf rounds toward -infinity, so the
+// negative cases are corrected explicitly to keep results bit-identical.
+inline INT appRound( FLOAT Value )
+{
+	// Matches floorf(Value + 0.5f): halfway cases up, negatives down.
+	const FLOAT Shifted = Value + 0.5f;
+	const INT Truncated = (INT)Shifted;
+	return ( Shifted < 0.0f && (FLOAT)Truncated != Shifted ) ? Truncated - 1 : Truncated;
+}
+inline INT appFloor( FLOAT Value )
+{
+	const INT Truncated = (INT)Value;
+	return ( Value < 0.0f && (FLOAT)Truncated != Value ) ? Truncated - 1 : Truncated;
+}
+inline INT appCeil( FLOAT Value )
+{
+	const INT Truncated = (INT)Value;
+	return ( Value > 0.0f && (FLOAT)Truncated != Value ) ? Truncated + 1 : Truncated;
+}
+#else
+CORE_API INT appRound( FLOAT Value );
+CORE_API INT appFloor( FLOAT Value );
+CORE_API INT appCeil( FLOAT Value );
+#endif
 
 /*-----------------------------------------------------------------------------
 	Memory functions.
@@ -412,9 +445,32 @@ inline void* operator new(size_t Size )
 inline void operator delete( void* Ptr )
 {
 	guard( "operator delete" );
-	appFree( Ptr );
+	if( Ptr )
+		appFree( Ptr );
 	unguard;
 }
+#if defined(PLATFORM_AMIGA) || (defined(PLATFORM_POSIX) && !defined(PLATFORM_PSVITA))
+// The Amiga C++ runtime (libsupc++) supplies operator new[]/delete[], but the
+// gcc15 build links against gcc 6.5's libsupc++, where size_t is unsigned int
+// (mangled _Znaj) while gcc15 emits calls to _Znam (size_t=unsigned long) — so
+// the array operators never resolve. Define them here (mapping to the same
+// app allocator as the scalar ones) so codegen matches the compiler's size_t.
+// Harmless for the 6.5 build: it just uses these instead of libsupc++'s.
+// Also needed for the native Linux x86 sanity build (verifies game data).
+inline void* operator new[]( size_t Size )
+{
+	guard( "operator new[]" );
+	return appMalloc( Size, "new[]" );
+	unguard;
+}
+inline void operator delete[]( void* Ptr )
+{
+	guard( "operator delete[]" );
+	if( Ptr )
+		appFree( Ptr );
+	unguard;
+}
+#endif
 
 /*-----------------------------------------------------------------------------
 	Fast inline memory copy/fill functions.

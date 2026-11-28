@@ -6,10 +6,6 @@
 		* Created by Tim Sweeney
 =============================================================================*/
 
-#ifdef PLATFORM_PSVITA
-#include <vitasdk.h>
-#endif
-
 #if defined(PLATFORM_SDL)
 #include "SDL2/SDL.h"
 #elif defined(PLATFORM_MSVC)
@@ -56,6 +52,10 @@
 #include <memory>
 
 #include "Core.h"
+
+#ifdef PLATFORM_AMIGA
+extern "C" void AmigaDebugLogf( const char* Fmt, ... );
+#endif
 
 #ifndef MAX_COMPUTERNAME_LENGTH
 #define MAX_COMPUTERNAME_LENGTH 256
@@ -200,7 +200,9 @@ CORE_API void appRequestExit()
 #elif defined(PLATFORM_SDL)
 	SDL_Event Ev;
 	Ev.type = SDL_QUIT;
-	Ev.quit.timestamp = SDL_GetTicks();
+#ifndef PLATFORM_SDL12_COMPAT
+	Ev.quit.timestamp = SDL_GetTicks(); // SDL 1.2 events have no timestamp.
+#endif
 	SDL_PushEvent( &Ev );
 #endif
 	GIsRequestingExit=1;
@@ -481,10 +483,22 @@ void appInit()
 	debugf( NAME_Init, "Detected: %s", SDL_GetPlatform() );
 
 	// CPU speed.
+#ifdef PLATFORM_AMIGA
+	// SDL 1.2 exposes a native 32-bit millisecond clock.  Avoid routing it
+	// through Uint64 and the 68k soft-float conversion helpers: those are both
+	// unnecessarily expensive and have produced incorrect frame deltas with
+	// this libnix toolchain.
+	DOUBLE Frequency = 1000.0;
+#else
 	DOUBLE Frequency = SDL_GetPerformanceFrequency();
+#endif
 	check(Frequency!=0.0);
 	GSecondsPerCycle = 1.0 / Frequency;
+#ifdef PLATFORM_AMIGA
+	debugf( NAME_Init, "CPU Timer Freq=%i Hz", 1000 );
+#else
 	debugf( NAME_Init, "CPU Timer Freq=%f Hz", (FLOAT)Frequency );
+#endif
 
 	// Get CPU info.
 	GPageSize = 4096; // TODO: sysconf?
@@ -613,7 +627,8 @@ CORE_API void* appGetDllHandle( const char* Filename )
 	if( (Cur = appStrchr( Test, '.' )) != NULL )
 		*Cur = '\0';
 
-	return appGetStaticExport( Test );
+	void* Result = appGetStaticExport( Test );
+	return Result;
 
 	unguard;
 }
@@ -752,8 +767,8 @@ CORE_API DOUBLE appSeconds()
 	static LARGE_INTEGER ret;
 	QueryPerformanceCounter(&ret);
 	return (DOUBLE)ret.QuadPart * GSecondsPerCycle;
-#elif defined(PLATFORM_PSVITA)
-	return (DOUBLE)sceKernelGetProcessTimeLow() * GSecondsPerCycle;
+#elif defined(PLATFORM_AMIGA)
+	return (DOUBLE)SDL_GetTicks() * 0.001;
 #elif defined(PLATFORM_SDL)
 	return (DOUBLE)SDL_GetPerformanceCounter() * GSecondsPerCycle;
 #else
@@ -767,8 +782,8 @@ CORE_API DWORD appCycles()
 	static LARGE_INTEGER ret;
 	QueryPerformanceCounter(&ret);
 	return ret.LowPart;
-#elif defined(PLATFORM_PSVITA)
-	return sceKernelGetProcessTimeLow();
+#elif defined(PLATFORM_AMIGA)
+	return SDL_GetTicks();
 #elif defined(PLATFORM_SDL)
 	return SDL_GetPerformanceCounter();
 #else
@@ -858,6 +873,9 @@ UBOOL appFindPackageFile( const char* In, const FGuid* Guid, char* Out )
 		return 0;
 
 	// Try file as specified.
+#ifdef UE_AMIGA_TRACE_ALL
+	AmigaDebugLogf( "[Amiga] FindPackage: '%s'", In );
+#endif
 	strcpy( Out, In );
 	if( appFSize( Out ) >= 0 )
 		return 1;
@@ -890,6 +908,9 @@ UBOOL appFindPackageFile( const char* In, const FGuid* Guid, char* Out )
 
 		// Check for file.
 		UBOOL Found = 0;
+#ifdef UE_AMIGA_TRACE_ALL
+		AmigaDebugLogf( "[Amiga] FindPackage: try '%s'", Out );
+#endif
 		Found = (appFSize(Out)>=0);
 		if( !Found && Ext )
 		{
@@ -907,6 +928,19 @@ UBOOL appFindPackageFile( const char* In, const FGuid* Guid, char* Out )
 		}
 	}
 
+#ifdef PLATFORM_AMIGA
+	// Script defaults name maps relative to the System drawer, e.g.
+	// "..\\maps\\Vortex2.unr". AmigaDOS has no ".." and the configured Paths
+	// may be volumes (UEGame:Maps/*.unr), so retry with the bare file name.
+	{
+		const char* Base = In;
+		for( const char* C = In; *C; C++ )
+			if( *C=='/' || *C=='\\' || *C==':' )
+				Base = C + 1;
+		if( Base != In && *Base )
+			return appFindPackageFile( Base, Guid, Out );
+	}
+#endif
 	// Not found.
 	return 0;
 	unguard;
@@ -984,6 +1018,17 @@ CORE_API UBOOL appMoveFile( const char* Src, const char* Dest )
 	UBOOL Success = MoveFile( Src, Dest )!=0;
 #else
 	UBOOL Success = rename( Src, Dest )==0;
+#ifdef PLATFORM_AMIGA
+	// libnix rename() can fail for otherwise valid AmigaDOS paths containing
+	// parent-directory components (the save path is normally "../Save").
+	// Both files are already closed here, so use a portable copy-and-unlink
+	// fallback.  This also makes quicksave work on mounted host directories.
+	if( !Success && appCopyFile( Src, Dest ) )
+	{
+		appUnlink( Src );
+		Success = 1;
+	}
+#endif
 #endif
 
 	if( !Success )
@@ -1644,10 +1689,24 @@ char* appUnixPath( const char* Path )
 	static char Results[16][1024];
 	static INT Count=0;
 	char* UnixPath = Results[Count++ & 15];
-	char* Cur = UnixPath;
-	appStrncpy( UnixPath, Path, 1024 );
-	while( Cur = strchr( Cur, '\\' ) )
-		*Cur = '/';
+	char* Out = UnixPath;
+	const char* In = Path;
+	while( *In && Out < UnixPath + ARRAY_COUNT(Results[0]) - 1 )
+	{
+		char C = *In++;
+		if( C == '\\' )
+			C = '/';
+#ifdef PLATFORM_AMIGA
+		// AmigaDOS uses repeated '/' to walk up parent directories.  Some
+		// UnrealScript defaults contain doubled backslashes (for example the
+		// Vortex2 start map); after slash conversion those must be folded or
+		// they resolve to a completely different path.
+		if( C == '/' && Out > UnixPath && Out[-1] == '/' )
+			continue;
+#endif
+		*Out++ = C;
+	}
+	*Out = 0;
 	return UnixPath;
 	unguard;
 }
@@ -1655,3 +1714,42 @@ char* appUnixPath( const char* Path )
 /*-----------------------------------------------------------------------------
 	The End.
 -----------------------------------------------------------------------------*/
+
+#ifdef UE_AMIGA_TRACE_ALL
+extern "C" void* _EH_FRAME_BEGINS__[];
+CORE_API void AmigaEhCheck( const char* Tag )
+	{
+		INT Bad = 0, Total = 0;
+		for( INT Obj = 1; _EH_FRAME_BEGINS__[Obj]; Obj++ )
+		{
+			BYTE* Start = (BYTE*)_EH_FRAME_BEGINS__[Obj];
+			BYTE* P = Start;
+			for( INT Rec = 0; Rec < 100000; Rec++ )
+			{
+				DWORD Len = *(DWORD*)P;
+				if( Len == 0 )
+					break;
+				if( Len == 0xffffffff || Len > 0x100000 )
+				{
+					debugf( NAME_Init, "EHCHECK[%s] obj %i at %08x: bad length %08x at %08x (rec %i)", Tag, Obj, (DWORD)Start, Len, (DWORD)P, Rec );
+					Bad++;
+					break;
+				}
+				DWORD Id = *(DWORD*)(P+4);
+				if( Id != 0 )
+				{
+					BYTE* Cie = (P+4) - Id;
+					Total++;
+					if( Cie < Start || Cie >= P || *(DWORD*)(Cie+4) != 0 )
+					{
+						if( Bad < 40 )
+							debugf( NAME_Init, "EHCHECK[%s] obj %i at %08x: FDE %08x -> bad CIE %08x (rec %i)", Tag, Obj, (DWORD)Start, (DWORD)P, (DWORD)Cie, Rec );
+						Bad++;
+					}
+				}
+				P += 4 + Len;
+			}
+		}
+		debugf( NAME_Init, "EHCHECK[%s] done: %i FDEs, %i bad", Tag, Total, Bad );
+	}
+#endif

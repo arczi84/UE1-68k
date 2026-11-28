@@ -1,0 +1,4 @@
+#pragma once
+
+#define UNREAL_MINIGL_VERSION "1.5.3"
+#define UNREAL_MINIGL_VERSION_DATE "14.11.2026"

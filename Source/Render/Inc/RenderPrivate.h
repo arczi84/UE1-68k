@@ -367,10 +367,6 @@ inline FLOAT SqrtApprox   (FLOAT F)
 	}
 	return F;								// compiles to fld [F].
 }
-#elif defined(PLATFORM_PSVITA)
-inline FLOAT DivSqrtApprox(FLOAT F) { return 1.0f / __builtin_sqrtf(F); }
-inline FLOAT DivApprox    (FLOAT F) { return 1.0f / F; }
-inline FLOAT SqrtApprox   (FLOAT F) { return __builtin_sqrtf(F); }
 #else
 inline FLOAT DivSqrtApprox(FLOAT F) {return 1.0/appSqrt(F);}
 inline FLOAT DivApprox    (FLOAT F) {return 1.0/F;}
@@ -476,6 +472,7 @@ class RENDER_API URender : public URenderBase
 	DWORD					PolysDraw;
 
 	// Which stats to display.
+	UBOOL FpsOnly;
 	UBOOL FpsStats;
 	UBOOL GlobalStats;
 	UBOOL MeshStats;

@@ -6,6 +6,10 @@
 		* Created by Tim Sweeney
 =============================================================================*/
 
+#ifdef PLATFORM_AMIGA
+extern "C" void AmigaDebugLogf( const char* Fmt, ... );
+#endif
+
 /*-----------------------------------------------------------------------------
 	FObjectExport.
 -----------------------------------------------------------------------------*/
@@ -227,6 +231,8 @@ struct FFileStatus
 //
 // Ansi file loader.
 //
+#include "UnArrayDiag.h"
+
 class FArchiveFileLoad : public FArchive
 {
 public:
@@ -235,23 +241,44 @@ public:
 	FArchiveFileLoad( const char* InFilename )
 	: File(NULL)
 	, Pos(0)
+#ifdef UE_MINIGL_READCACHE
+	, ReadBuffer(NULL), ReadStart(0), ReadCount(0), FilePos(0), UseReadCache(1)
+#endif
 	{
 		guard(FArchiveFileLoad::FArchiveFileLoad);
 		appStrcpy( Filename, InFilename );
 		File = appFopen( Filename, "rb" );	
 		if( File == NULL )
 			appThrowf( LocalizeError("OpenFailed") );
+#ifdef PLATFORM_AMIGA
+		// Keep package I/O independent of the C runtime's default BUFSIZ
+		// (recent libnix uses 1 KiB instead of the previous 64 KiB).
+		INT FileBufferKiB = 64;
+		Parse( appCmdLine(), "MGLFILEBUFFER=", FileBufferKiB );
+		FileBufferKiB = Clamp( FileBufferKiB, 8, 1024 );
+		setvbuf( File, NULL, _IOFBF, FileBufferKiB*1024 );
+#endif
 		appFseek( File, 0, USEEK_END );
 		Eof = appFtell( File );
 		appFseek( File, 0, USEEK_SET );
+#ifdef UE_MINIGL_READCACHE
+		Parse( appCmdLine(), "MGLREADCACHE=", UseReadCache );
+#endif
 		unguard;
 	}
 	FArchiveFileLoad()
-	: File(NULL)
+	: File(NULL), Pos(0)
+#ifdef UE_MINIGL_READCACHE
+	, ReadBuffer(NULL), ReadStart(0), ReadCount(0), FilePos(0), UseReadCache(0)
+#endif
 	{}
 	~FArchiveFileLoad()
 	{
 		guard(FArchiveFileLoad::~FArchiveFileLoad);
+#ifdef UE_MINIGL_READCACHE
+		if( ReadBuffer )
+			appFree( ReadBuffer );
+#endif
 		if( File )
 			appFclose( File );
 		File = NULL;
@@ -262,6 +289,16 @@ public:
 		guard(FArchiveFileLoad::Seek);
 		check(InPos>=0);
 		check(InPos<=Eof);
+#ifdef UE_MINIGL_READCACHE
+		if( UseReadCache )
+		{
+			if( InPos<0 || InPos>Eof )
+				appErrorf( "Read cache seek outside file: %i/%i", InPos, Eof );
+			// The underlying FILE cursor is moved only on a cache miss.
+			Pos = InPos;
+			return;
+		}
+#endif
 		INT Result = appFseek(File,InPos,USEEK_SET);
 		if( Result!=0 )
 			appErrorf( "Seek Failed %i/%i (%i): %i %i", InPos, Eof, Pos, Result, appFerror(File) );
@@ -270,15 +307,26 @@ public:
 	}
 	INT Tell()
 	{
+#ifdef UE_MINIGL_READCACHE
+		if( UseReadCache )
+			return Pos;
+#endif
 		return appFtell( File );
 	}
 	void Push( FFileStatus& St, BYTE* NewBuffer )
 	{
-		St.SavedPos = appFtell( File );
+		St.SavedPos = Tell();
 	}
 	void Pop( FFileStatus& St )
 	{
 		guardSlow(FArchiveFileLoad::Pop);
+#ifdef UE_MINIGL_READCACHE
+		if( UseReadCache )
+		{
+			Seek( St.SavedPos );
+			return;
+		}
+#endif
 		INT Result = appFseek( File, St.SavedPos, USEEK_SET );
 		if( Result!=0 )
 			appErrorf( "Seek Failed %i/%i (%i): %i %i", St.SavedPos, Eof, Pos, Result, appFerror(File) );
@@ -287,6 +335,55 @@ public:
 	}
 	FArchive& Serialize( void* V, INT Length )
 	{
+#ifdef UE_MINIGL_READCACHE
+		if( UseReadCache )
+		{
+			// Subtraction avoids signed overflow on malformed package lengths.
+			if( Pos<0 || Pos>Eof || Length<0 || Length>Eof-Pos )
+				appErrorf( "Read cache outside file: Pos=%i Length=%i Size=%i", Pos, Length, Eof );
+			BYTE* Dest = (BYTE*)V;
+			while( Length>0 )
+			{
+				if( Pos>=ReadStart && Pos-ReadStart<ReadCount )
+				{
+					INT Offset = Pos-ReadStart;
+					INT Count = Min( Length, ReadCount-Offset );
+					appMemcpy( Dest, ReadBuffer+Offset, Count );
+					Dest += Count;
+					Pos += Count;
+					Length -= Count;
+					continue;
+				}
+				if( FilePos!=Pos )
+				{
+					if( appFseek( File, Pos, USEEK_SET )!=0 )
+						appErrorf( "Read cache seek failed: %i Error=%i", Pos, appFerror(File) );
+					FilePos = Pos;
+				}
+				// Large blocks go straight into the caller's buffer, avoiding a copy.
+				if( Length>=ReadCapacity )
+				{
+					FilePos = -1; // Force a seek if a failed read is caught by the caller.
+					if( appFread( Dest, 1, Length, File )!=Length )
+						appErrorf( "Read cache direct read failed: %i Error=%i", Length, appFerror(File) );
+					Pos += Length;
+					FilePos = Pos;
+					return *this;
+				}
+				if( !ReadBuffer )
+					ReadBuffer = (BYTE*)appMalloc( ReadCapacity, "PackageReadCache" );
+				ReadStart = Pos;
+				INT Wanted = Min( (INT)ReadCapacity, Eof-Pos );
+				ReadCount = 0; // A partial/failed refill must never become a cache hit.
+				FilePos = -1;
+				if( appFread( ReadBuffer, 1, Wanted, File )!=Wanted )
+					appErrorf( "Read cache refill failed: %i Error=%i", Wanted, appFerror(File) );
+				ReadCount = Wanted;
+				FilePos = Pos+ReadCount;
+			}
+			return *this;
+		}
+#endif
 		INT Count = appFread( V, Length, 1, File );
 		if( Count!=1 && Length!=0 )
 			appErrorf( "appFread failed: Count=%i Length=%i Error=%i", Count, Length, appFerror(File) );
@@ -297,6 +394,11 @@ public:
 //!!private:
 	FILE* File;
 	INT Eof;
+#ifdef UE_MINIGL_READCACHE
+	enum { ReadCapacity=64*1024 };
+	BYTE* ReadBuffer;
+	INT ReadStart, ReadCount, FilePos, UseReadCache;
+#endif
 };
 
 /*----------------------------------------------------------------------------
@@ -438,6 +540,9 @@ class ULinkerLoad : public ULinker, public FArchiveFileLoad
 	,	LoadFlags( InLoadFlags )
 	{
 		guard(ULinkerLoad::ULinkerLoad);
+#ifdef PLATFORM_AMIGA
+		AmigaDebugLogf( "[Amiga] ULinkerLoad ctor: file '%s' opened OK, entering...", InFilename );
+#endif
 		debugf( "Loading: %s", InParent->GetFullName() );
 
 		// Error if linker already loaded.
@@ -459,12 +564,20 @@ class ULinkerLoad : public ULinker, public FArchiveFileLoad
 		unguard;
 
 		// Read summary from file.
+#ifdef PLATFORM_AMIGA
+		AmigaDebugLogf( "[Amiga] ULinkerLoad: about to read Summary (FileSize=%d)...", FileSize );
+#endif
 		guard(LoadSummary);
 		*this << Summary;
 		ArVer = Summary.FileVersion;
 		if( Cast<UPackage>(LinkerRoot) )
 			Cast<UPackage>(LinkerRoot)->PackageFlags = Summary.PackageFlags;
 		unguard;
+#ifdef PLATFORM_AMIGA
+		AmigaDebugLogf( "[Amiga] Linker '%s': Ver=%d Tag=%08x Names=%d Imports=%d Exports=%d Heritage=%d",
+			Filename, Summary.FileVersion, (unsigned)Summary.Tag,
+			Summary.NameCount, Summary.ImportCount, Summary.ExportCount, Summary.HeritageCount );
+#endif
 		//if( Summary.FileVersion < 61 )
 		//	debugf("!!!!!!!!!!!!!!!!!!!!!%s %i",Filename,Summary.FileVersion);
 
@@ -540,6 +653,9 @@ class ULinkerLoad : public ULinker, public FArchiveFileLoad
 		}
 		unguard;
 
+#ifdef PLATFORM_AMIGA
+		AmigaDebugLogf( "[Amiga] Linker: names/imports/exports loaded OK, generating export info..." );
+#endif
 		// Generate export in-memory info.
 		guard(GenerateExportInfo);
 		for( INT i=0; i<Summary.ExportCount; i++ )
@@ -618,14 +734,68 @@ class ULinkerLoad : public ULinker, public FArchiveFileLoad
 					check(Import.ClassName==NAME_Package);
 					check(Import.ClassPackage==NAME_Core);
 					UPackage* TmpPkg = GObj.CreatePackage( NULL, *Import.ObjectName );
-					Import.SourceLinker = GObj.GetPackageLinker( TmpPkg, NULL, LOAD_Throw | (LoadFlags & LOAD_Propagate), NULL, NULL );
+					// Check for a missing package file up front: exceptions thrown
+					// by nested package loads are not reliably caught by this 68k
+					// toolchain's unwinder, so do not rely on the catch below.
+					{
+						UBOOL Loaded = 0;
+						for( INT k=0; k<GObj.Loaders.Num() && !Loaded; k++ )
+							Loaded = GObj.GetLoader(k)->LinkerRoot == TmpPkg;
+						char Found[256];
+#if defined(PLATFORM_AMIGA) && !defined(UE_NO_EDITOR_SKIP)
+						// The Amiga port has no UnrealEd: Editor.u (shipped on the
+						// game discs) declares native classes from Editor.dll such
+						// as Editor.TransBuffer, so loading it fails even when the
+						// file exists. Maps only reference it through stray editor
+						// textures (Dug: B_CollOn, Ruins/NaliC: Bkgnd).
+						if( !Loaded && appStricmp( *Import.ObjectName, "Editor" )==0 )
+						{
+							debugf( NAME_Warning, "Skipping editor package %s (%s), imports from it are None", *Import.ObjectName, Filename );
+							Import.SourceLinker = NULL;
+							return;
+						}
+#endif
+						if( !Loaded && !appFindPackageFile( *Import.ObjectName, NULL, Found ) )
+						{
+							debugf( NAME_Warning, "Missing import package %s (%s), imports from it are None", *Import.ObjectName, Filename );
+							Import.SourceLinker = NULL;
+							return;
+						}
+					}
+					// A missing import package (e.g. maps saved by UnrealEd that
+					// still reference Editor.B_CollOn, while this port ships no
+					// Editor.u) leaves the import unresolved instead of failing
+					// the whole map; CreateImport then yields NULL. Class imports
+					// from such a package stay fatal below.
+					try
+					{
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+						AmigaDebugLogf( "[Amiga] VerifyImport: package %s for %s", *Import.ObjectName, Filename );
+#endif
+						Import.SourceLinker = GObj.GetPackageLinker( TmpPkg, NULL, LOAD_Throw | (LoadFlags & LOAD_Propagate), NULL, NULL );
+					}
+					catch( char* Error )
+					{
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+						AmigaDebugLogf( "[Amiga] VerifyImport: caught '%s'", Error );
+#endif
+						debugf( NAME_Warning, "Missing import package %s (%s): %s", *Import.ObjectName, Filename, Error );
+						Import.SourceLinker = NULL;
+						return;
+					}
 				}
 				else
 				{
 					check(Import.PackageIndex<0);
 					VerifyImport( -Import.PackageIndex-1 );
 					Import.SourceLinker = ImportMap(-Import.PackageIndex-1).SourceLinker;
-					check(Import.SourceLinker);
+					if( !Import.SourceLinker && Import.ClassName!=NAME_Class )
+					{
+						debugf( NAME_Warning, "Failed import: %s %s (package missing), using None", *Import.ClassName, *Import.ObjectName );
+						return;
+					}
+					if( !Import.SourceLinker )
+						appThrowf( LocalizeError("FailedImport"), *Import.ClassName, *Import.ObjectName, Filename );
 					FObjectImport* Top;
 					for
 					(	Top = &Import
@@ -946,6 +1116,9 @@ private:
 		Seek( Export.SerialOffset, Export.SerialSize );
 
 		// Load the object.
+#ifdef UE_ARRAY_DIAG
+		FArrayDiagScope ArrayDiag( Filename, Object->GetFullName(), this, Export.SerialOffset, Export.SerialSize );
+#endif
 		Object->Serialize( *this );
 		//debugf(NAME_Log,"    %s: %i", Object->GetFullName(), Export.Size );
 

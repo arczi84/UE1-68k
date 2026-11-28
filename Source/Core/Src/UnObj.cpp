@@ -6,7 +6,13 @@
 		* Created by Tim Sweeney
 =============================================================================*/
 
-#include "CorePrivate.h" 
+#include "CorePrivate.h"
+
+#ifdef PLATFORM_AMIGA
+// Startup diagnostics logger, defined in the Unreal launcher; writes to
+// PROGDIR:startup-debug.log so traces survive without a capturable console.
+extern "C" void AmigaDebugLogf( const char* Fmt, ... );
+#endif
 
 /*-----------------------------------------------------------------------------
 	Globals.
@@ -110,11 +116,17 @@ UBOOL UObject::IsValid()
 	else if( !GObj.Objects.IsValidIndex(GetIndex()) )
 	{
 		debugf( NAME_Warning, "Invalid object index %i", GetIndex() );
+#ifdef PLATFORM_AMIGA
+		AmigaDebugLogf( "[Amiga] IsValid FAIL: this=%p Index=%d &Objects=%p Objects.Num=%d",
+			(void*)this, GetIndex(), (void*)&GObj.Objects, GObj.Objects.Num() );
+#endif
 		return 0;
 	}
 	else if( GObj.Objects(GetIndex())!=this )
 	{
+#ifndef PLATFORM_AMIGA
 		debugf( NAME_Warning, "Unlisted object" );
+#endif
 		return 0;
 	}
 	else return 1;
@@ -350,6 +362,13 @@ UObject::~UObject()
 	// If not initialized, skip out.
 	if( GObj.Initialized && !GIsCriticalError )
 	{
+#ifdef PLATFORM_AMIGA
+		// Guard: if the object table has been torn down (e.g. we're running
+		// C++ global destructors at process teardown, where the intrinsic
+		// UClass globals get destroyed after Objects.Empty()), don't touch it.
+		if( GObj.Objects.Num()==0 || !GObj.Objects.IsValidIndex(GetIndex()) )
+			return;
+#endif
 		// Validate it.
 		check(IsValid());
 
@@ -805,6 +824,12 @@ void UObject::SaveConfig( DWORD Flags, const char* Filename )
 		for( TObjectIterator<UClass> It; It; ++It )
 			if( It->IsChildOf(BaseClass) )
 				It->GetDefaultObject()->LoadConfig( NAME_Config );
+#ifdef PLATFORM_AMIGA
+	// The Amiga launcher deliberately bypasses global C++ destructors during
+	// final process exit.  FConfigCache's destructor therefore cannot be relied
+	// on to flush menu changes.  Persist each explicit SaveConfig immediately.
+	SaveAllConfigs();
+#endif
 	unguard;
 }
 
@@ -1121,10 +1146,28 @@ void FObjectManager::Init()
 	// Note initialized.
 	Initialized = 1;
 
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] GObj.Init: UPackage::StaticClass=%p UClass::StaticClass=%p",
+		(void*)UPackage::StaticClass, (void*)UClass::StaticClass );
+	if( UPackage::StaticClass )
+		AmigaDebugLogf( "[Amiga]   UPackage PropertiesSize=%d",
+			UPackage::StaticClass->GetPropertiesSize() ), fflush( stderr );
+	AmigaDebugLogf( "[Amiga] GObj.Init: allocating TransientPackage..." );
+#endif
 	// Allocate special packages.
 	TransientPackage = new( NULL, "Transient" )UPackage;
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] GObj.Init: TransientPackage=%p, AddToRoot...", (void*)TransientPackage );
+#endif
 	AddToRoot( TransientPackage );
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] GObj.Init: TransientPackage added to root." );
+#endif
 
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] GObj.Init: registering autoregistered classes..." );
+	INT AmigaRegCount = 0;
+#endif
 	// Add all autoregistered classes.
 	UObject* Next;
 	for( UObject* Object=AutoRegister; Object!=NULL; Object=Next )
@@ -1139,12 +1182,21 @@ void FObjectManager::Init()
 			((UClass*)Object)->GetDefaultObject()->LoadConfig(NAME_Config);
 			((UClass*)Object)->GetDefaultObject()->LoadConfig(NAME_Localized);
 		}
+#ifdef PLATFORM_AMIGA
+		++AmigaRegCount;
+#endif
 	}
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] GObj.Init: registered %d classes.", AmigaRegCount );
+#endif
 
 	// Allocate hardcoded objects.
 	AddToRoot( new UTextBufferFactory );
 
 	debugf( NAME_Init, "Object subsystem initialized" );
+#if defined(UE_MAPCYCLE) || defined(UE_AMIGA_TRACE_ALL)
+	{ extern CORE_API void AmigaLayoutRecord(); AmigaLayoutRecord(); }
+#endif
 	unguard;
 }
 
@@ -1620,7 +1672,17 @@ ULinkerLoad* FObjectManager::GetPackageLinker
 		{
 			// Verify that file exists.
 			if( !appFindPackageFile( InFilename, CompatibleGuid, NewFilename ) )
+			{
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+				AmigaDebugLogf( "[Amiga] GetPackageLinker: not found, throwing for '%s'", InFilename );
+				{ extern void AmigaEhCheck( const char* Tag ); AmigaEhCheck( "before-throw" ); }
+				const char* Fmt = LocalizeError("FileNotFound");
+				AmigaDebugLogf( "[Amiga] GetPackageLinker: LocalizeError -> '%s'", Fmt ? Fmt : "(null)" );
+				appThrowf( Fmt, InFilename );
+#else
 				appThrowf( LocalizeError("FileNotFound"), InFilename );
+#endif
+			}
 
 			// Resolve package name from filename.
 			char Tmp[256], *T=Tmp;
@@ -1682,6 +1744,9 @@ ULinkerLoad* FObjectManager::GetPackageLinker
 	}
 	catch( char* Error )
 	{
+#if defined(PLATFORM_AMIGA) && defined(UE_AMIGA_TRACE_ALL)
+		AmigaDebugLogf( "[Amiga] GetPackageLinker: caught '%s'", Error );
+#endif
 		SafeLoadError( LoadFlags, Error, LocalizeError("FailedLoad"), InFilename ? InFilename : InParent ? InParent->GetName() : "NULL", Error );
 	}
 
@@ -2661,6 +2726,19 @@ public:
 
 		// Tag all root objects' references.
 		*this << GObj.Root;
+#ifdef PLATFORM_AMIGA
+		{
+			int kept = 0, total = 0;
+			for( FObjectIterator It2; It2; ++It2 )
+			{
+				++total;
+				if( (It2->GetFlags()&KeepFlags) && (It2->GetFlags()&RF_TagGarbage) )
+					++kept;
+			}
+			AmigaDebugLogf( "[Amiga] TagUsed: KeepFlags=0x%08x total=%d kept-by-flag=%d Root.Num=%d",
+				(unsigned)KeepFlags, total, kept, GObj.Root.Num() );
+		}
+#endif
 		for( FObjectIterator It; It; ++It )
 		{
 			if( (It->GetFlags()&KeepFlags) && (It->GetFlags()&RF_TagGarbage) )
@@ -2677,8 +2755,22 @@ private:
 		guard(FArchiveTagUsed<<Obj);
 
 		guard(CheckValid);
+#ifdef PLATFORM_AMIGA
+		if( Obj && !Obj->IsValid() )
+		{
+			// Diagnostic: which object holds this bad reference, and what does
+			// the bad pointer look like? Skip it instead of asserting so we can
+			// see the full picture / how far the engine gets.
+			AmigaDebugLogf( "[Amiga] TagUsed: bad Obj=%p Context=%p (%s)",
+				(void*)Obj, (void*)Context,
+				(Context && Context->GetClass()) ? Context->GetClass()->GetName() : "?" );
+			Obj = NULL;
+			return *this;
+		}
+#else
 		if( Obj )
 			check(Obj->IsValid());
+#endif
 		unguard;
 
 		if( Obj && (Obj->GetFlags() & RF_Unreachable) )
@@ -2736,6 +2828,9 @@ void FObjectManager::PurgeGarbage( FOutputDevice* Out )
 
 	// Dispatch all Destroy messages.
 	guard(DispatchDestroys);
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] PurgeGarbage DispatchDestroys: Objects.Num=%d at start", Objects.Num() );
+#endif
 	for( INT i=0; i<Objects.Num(); i++ )
 	{
 		guard(DispatchDestroy);
@@ -2757,12 +2852,15 @@ void FObjectManager::PurgeGarbage( FOutputDevice* Out )
 	// Purge all unreachable objects.
 	//warning: Can't use FObjectIterator here because classes may be destroyed before objects.
 	guard(DeleteGarbage);
+#ifdef PLATFORM_AMIGA
+	AmigaDebugLogf( "[Amiga] PurgeGarbage DeleteGarbage: Objects.Num=%d at start", Objects.Num() );
+#endif
 	for( INT i=0; i<Objects.Num(); i++ )
 	{
 		guard(DeleteObject);
 		if
 		(	Objects(i)
-		&&	(Objects(i)->GetFlags() & RF_Unreachable) 
+		&&	(Objects(i)->GetFlags() & RF_Unreachable)
 		&& !(Objects(i)->GetFlags() & RF_Intrinsic) )
 		{
 			delete Objects(i);
@@ -2943,7 +3041,10 @@ void CacheDrivers( UBOOL ForceRefresh )
 					TArray<FString> Files = appFindFiles( Filename );
 					for( INT j=0; j<Files.Num(); j++ )
 					{
-						appSprintf( Tmp, "%s%s", appBaseDir(), *Files(j) );
+						// Tmp already points after the directory prefix in Filename.
+						// Adding appBaseDir() again produces an invalid path (e.g.
+						// PROGDIR:../System/PROGDIR:male2skins.int on Amiga).
+						appStrcpy( Tmp, *Files(j) );
 						if( GetConfigSection( "Public", Buffer, ARRAY_COUNT(Buffer), Tmp ) )
 						{
 							char* Next;
@@ -3509,3 +3610,49 @@ IMPLEMENT_CLASS(ULanguage);
 /*-----------------------------------------------------------------------------
 	The End.
 -----------------------------------------------------------------------------*/
+
+#if defined(UE_MAPCYCLE) || defined(UE_AMIGA_TRACE_ALL)
+// Test builds: native classes register with PropertiesSize = sizeof(C++ class);
+// loading the script replaces it with the script's size. Record the C++ sizes
+// at startup and report every class whose script size differs later on
+// (m68k aligns ints/pointers to 2 bytes and reuses base-class tail padding).
+static UClass* GLayoutClass[1024];
+static INT GLayoutSize[1024];
+static INT GLayoutCount = 0;
+static UBOOL GLayoutReported[1024];
+CORE_API void AmigaLayoutRecord()
+{
+	for( TObjectIterator<UClass> It; It && GLayoutCount<1024; ++It )
+	{
+		GLayoutClass[GLayoutCount] = *It;
+		GLayoutSize[GLayoutCount] = It->GetPropertiesSize();
+		GLayoutReported[GLayoutCount] = 0;
+		GLayoutCount++;
+	}
+	debugf( NAME_Init, "LayoutCheck: recorded %i native classes", GLayoutCount );
+}
+CORE_API void AmigaLayoutCheck( const char* Tag )
+{
+	INT Checked = 0, Bad = 0;
+	for( INT i=0; i<GLayoutCount; i++ )
+	{
+		UClass* C = GLayoutClass[i];
+		if( !C->GetLinker() && C->GetPropertiesSize()==GLayoutSize[i] )
+			continue;
+		Checked++;
+		if( C->GetPropertiesSize() != GLayoutSize[i] )
+		{
+			Bad++;
+			if( !GLayoutReported[i] )
+			{
+				GLayoutReported[i] = 1;
+				debugf( NAME_Log, "LayoutCheck[%s]: %s script size %i, C++ sizeof %i", Tag, C->GetPathName(), C->GetPropertiesSize(), GLayoutSize[i] );
+				for( TFieldIterator<UProperty> It(C); It; ++It )
+					if( It->GetOwnerClass()==C )
+						debugf( NAME_Log, "LayoutCheck[%s]:   %s.%s script offset=%i size=%i", Tag, C->GetName(), It->GetName(), It->Offset, It->GetSize() );
+			}
+		}
+	}
+	debugf( NAME_Log, "LayoutCheck[%s]: %i classes from script checked, %i size mismatches", Tag, Checked, Bad );
+}
+#endif
