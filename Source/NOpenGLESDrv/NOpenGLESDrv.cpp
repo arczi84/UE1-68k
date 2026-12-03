@@ -520,7 +520,13 @@ void UNOpenGLESRenderDevice::Unlock( UBOOL Blit )
 
 	FlushTriangles();
 
+#ifndef AMIGA_USE_OGLES2
 	glFlush();
+#endif
+	// ogles2: no glFlush here.  It waits until the GPU has drawn the frame,
+	// and aglSwapBuffers, which follows, hands the frame to the GPU anyway.
+	// Without the wait, the 68k builds the next frame while the GPU draws
+	// this one.
 
 	unguard;
 }
@@ -1321,6 +1327,27 @@ void UNOpenGLESRenderDevice::SetTexture( INT TMU, FTextureInfo& Info, DWORD Poly
 		TexAlloc.AddItem( Bind->Id );
 	}
 
+	UBOOL NewObject = !OldBind;
+#ifdef AMIGA_USE_OGLES2
+	// A texture that changes while it is drawn (light and fog maps, fire,
+	// water) goes round three texture objects.  The GPU draws the previous
+	// frame while the 68k builds this one, and an upload into a texture
+	// object that the GPU still reads waits until that frame is drawn.
+	if( OldBind && RealtimeChanged )
+	{
+		GLuint Next = Bind->Ring[Bind->RingPos];
+		Bind->Ring[Bind->RingPos] = Bind->Id;
+		Bind->RingPos ^= 1;
+		if( !Next )
+		{
+			glGenTextures( 1, &Next );
+			TexAlloc.AddItem( Next );
+			NewObject = true;
+		}
+		Bind->Id = Next;
+	}
+#endif
+
 	SetActiveUnit( TMU );
 	glBindTexture( GL_TEXTURE_2D, Bind->Id );
 
@@ -1328,12 +1355,12 @@ void UNOpenGLESRenderDevice::SetTexture( INT TMU, FTextureInfo& Info, DWORD Poly
 	{
 		// New texture or it has changed, upload it.
 		Info.TextureFlags &= ~TF_RealtimeChanged;
-		UploadTexture( Info, ( PolyFlags & PF_Masked ), !OldBind );
+		UploadTexture( Info, ( PolyFlags & PF_Masked ), NewObject );
 		// TODO: This depends on PolyFlags, not Info.
 #ifdef AMIGA_USE_OGLES2
 		// The parameters stay with the texture object: not again for every
 		// re-upload of a dynamic light/fog map.
-		if( !OldBind )
+		if( NewObject )
 #endif
 		UpdateTextureFilter( Info, PolyFlags );
 	}
