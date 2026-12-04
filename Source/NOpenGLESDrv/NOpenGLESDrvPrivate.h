@@ -95,6 +95,12 @@ class DLL_EXPORT UNOpenGLESRenderDevice : public URenderDevice
 		GLuint Id;
 		INT BaseMip;
 		INT MaxLevel;
+#ifdef AMIGA_USE_OGLES2
+		// The two older texture objects of a texture that changes while it
+		// is drawn (see SetTexture), 0 until used.
+		GLuint Ring[2];
+		INT RingPos;
+#endif
 	};
 #ifdef AMIGA_USE_OGLES2
 	// Hashed instead of TMap: TMap::Find is a linear search, and every light
